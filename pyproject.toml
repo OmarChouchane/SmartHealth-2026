@@ -1,0 +1,49 @@
+[project]
+name = "smarthealth"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["fastapi", "uvicorn"]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx", "import-linter"]
+mcp = ["mcp", "httpx"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+# Règles d'architecture vérifiées automatiquement : `lint-imports`
+[tool.importlinter]
+root_package = "smarthealth"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Hexagone : couches adapters -> application -> domain"
+type = "layers"
+layers = [
+    "smarthealth.consultations.adapters",
+    "smarthealth.consultations.application",
+    "smarthealth.consultations.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "Le domaine n'importe aucun framework ni infra"
+type = "forbidden"
+source_modules = ["smarthealth.consultations.domain"]
+forbidden_modules = ["fastapi", "pydantic", "smarthealth.shared"]
+
+[[tool.importlinter.contracts]]
+name = "Modules étanches : communication par événements uniquement"
+type = "independence"
+modules = [
+    "smarthealth.consultations",
+    "smarthealth.notifications",
+    "smarthealth.history",
+]
