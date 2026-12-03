@@ -70,14 +70,14 @@ flowchart LR
         end
         subgraph POUT["Ports sortants"]
             P1["ConsultationRepository"]
-            P2["EventPublisher"]
+            P2["Outbox<br/>(même transaction que le repository)"]
             P3["Notifier"]
         end
     end
 
     subgraph OUT["Adaptateurs sortants"]
         DB[("Base de données<br/>SQLite / PostgreSQL")]
-        BUS["Bus d'événements<br/>in-memory / RabbitMQ"]
+        BUS["Relais outbox<br/>(SQLite → RabbitMQ en prod)"]
         SMTP["Client SMTP (fake)"]
         SMS["Passerelle SMS (fake)"]
     end
@@ -85,7 +85,8 @@ flowchart LR
     REST --> UC1 & UC2
     MCPA -.lecture.-> REST
     UC1 & UC2 --> DOM
-    UC1 & UC2 --> P1 & P2
+    UC1 & UC2 --> P1
+    P1 -. même transaction .- P2
     P1 --> DB
     P2 --> BUS
     BUS -.ConsultationValidee.-> P3
@@ -104,6 +105,11 @@ flowchart LR
 **Choix assumé :** le port `Notifier` est consommé par le module *notifications* (déclenché par
 l'événement `ConsultationValidee`) plutôt qu'appelé directement par le cas d'usage. La validation
 ne dépend donc pas de la disponibilité du SMS (BNF2).
+
+**Règle de non-chevauchement et concurrence :** le domaine vérifie la règle sur l'agenda lu, mais
+deux demandes simultanées peuvent lire le même agenda libre (*check-then-act*). La base porte donc
+une garde au moment de l'écriture : triggers SQLite (implémentés), contrainte `EXCLUDE` sur
+`tstzrange` en PostgreSQL ([ADR 0004](adr/0004-garde-chevauchement-concurrence.md)).
 
 **Règle appliquée par l'outillage :** `lint-imports` échoue si `domain/` importe FastAPI, pydantic ou
 une autre couche, ou si un module importe directement un autre module.

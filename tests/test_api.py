@@ -1,8 +1,6 @@
-"""Tests d'intégration : API REST + SQLite + bus + projection CQRS + notifications."""
+"""Tests d'intégration : API REST + SQLite + outbox + projection CQRS + notifications."""
 import pytest
 from fastapi.testclient import TestClient
-
-from smarthealth.main import create_app
 
 DEMANDE = {
     "patient_id": "P-001",
@@ -14,8 +12,12 @@ DEMANDE = {
 
 
 @pytest.fixture
-def client():
-    return TestClient(create_app(":memory:", ":memory:"))
+def client(make_app):
+    return TestClient(make_app())
+
+
+def canaux(journal: dict) -> list[str]:
+    return sorted(n["canal"] for n in journal["envoyees"])
 
 
 def test_flux_complet_demande_validation_historique(client):
@@ -30,7 +32,7 @@ def test_flux_complet_demande_validation_historique(client):
     assert client.get("/patients/P-001/historique").json()[0]["statut"] == "VALIDEE"
 
     journal = client.get("/demo/notifications").json()
-    assert len(journal["email"]) == 1 and len(journal["sms"]) == 1
+    assert canaux(journal) == ["email", "sms"] and journal["en_attente"] == 0
 
 
 def test_chevauchement_renvoie_409(client):
@@ -56,10 +58,10 @@ def test_resilience_eda_sms_en_panne_puis_rejoue(client):
 
     assert client.post(f"/consultations/{cid}/validation").status_code == 200
     journal = client.get("/demo/notifications").json()
-    assert journal["sms"] == [] and journal["en_attente"] == 1
-    assert len(journal["email"]) == 1  # les autres consommateurs ne sont pas bloqués
+    assert canaux(journal) == ["email"]  # les autres consommateurs ne sont pas bloqués
+    assert journal["en_attente"] == 1
 
-    client.post("/demo/sms/panne/false")
+    client.post("/demo/sms/panne/false")  # le relais tourne après chaque écriture
     journal = client.get("/demo/notifications").json()
-    assert len(journal["sms"]) == 1 and journal["en_attente"] == 0
-    assert len(journal["email"]) == 1  # pas de doublon d'email au rejeu
+    assert canaux(journal) == ["email", "sms"] and journal["en_attente"] == 0
+    assert len(client.app.state.smtp.journal) == 1  # pas de doublon d'email au rejeu

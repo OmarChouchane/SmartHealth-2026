@@ -20,7 +20,9 @@ en conception (schémas + justification), sauf demande explicite.
 ## Stack (version simple, sans Docker)
 - Python 3.11+, FastAPI, sqlite3 (stdlib), pytest.
 - `import-linter` pour imposer les règles de dépendance (hexagonal + frontières de modules).
-- Bus in-memory derrière le port EventPublisher (RabbitMQ + outbox : en conception seulement).
+- Transactional outbox SQLite + relais en processus (`shared/outbox.py`) ; RabbitMQ en conception seulement.
+- Handlers d'événements idempotents (clé `event_id`) : la livraison est « au moins une fois ».
+- Non-chevauchement garanti côté base (triggers SQLite, `BEGIN IMMEDIATE`) ; PostgreSQL : ADR 0004.
 - SDK Python officiel `mcp` (v2, `MCPServer`) pour le serveur MCP.
 - PostgreSQL, RabbitMQ, OpenTelemetry : décrits dans /docs, non implémentés.
 - Diagrammes en Mermaid dans les fichiers Markdown de /docs (versionnés, rendus par GitHub).

@@ -2,6 +2,8 @@
 
 Alimenté uniquement par les événements : ne lit jamais les tables du module consultations.
 Cohérence à terme : la projection peut avoir un léger retard sur l'écriture.
+Idempotente : rejouer un événement ne change pas le résultat (INSERT OR IGNORE, UPDATE
+vers un état fixe). L'ordre par abonné est garanti par le relais de l'outbox.
 """
 import sqlite3
 
@@ -28,9 +30,11 @@ class HistoriqueProjection:
 
     # --- côté événements (mise à jour de la projection) ---
     def on_demandee(self, e: ConsultationDemandee) -> None:
+        # OR IGNORE (et non OR REPLACE) : une relivraison ne doit pas ramener une
+        # consultation déjà VALIDEE à DEMANDEE.
         with self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO historique_patient VALUES (?, ?, ?, ?, ?, ?, 'DEMANDEE')",
+                "INSERT OR IGNORE INTO historique_patient VALUES (?, ?, ?, ?, ?, ?, 'DEMANDEE')",
                 (e.consultation_id, e.patient_id, e.praticien_id,
                  e.debut.isoformat(), e.fin.isoformat(), e.motif),
             )

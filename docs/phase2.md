@@ -41,14 +41,14 @@ sequenceDiagram
     actor Praticien
     participant API as consultations (API)
     participant DB as Base écriture
-    participant Bus as Bus d'événements
+    participant Bus as Relais outbox
     participant Notif as notifications
     participant Hist as history (projection)
 
     Praticien->>API: POST /consultations/{id}/validation
-    API->>DB: statut = VALIDEE (+ outbox)
-    API->>Bus: publish(ConsultationValidee)
+    API->>DB: BEGIN · statut = VALIDEE · INSERT outbox · COMMIT
     API-->>Praticien: 200 VALIDEE (n'attend personne)
+    Bus->>DB: lit les événements non traités
     par Consommateurs indépendants
         Bus-)Notif: ConsultationValidee
         Notif-)Notif: email + SMS
@@ -81,24 +81,38 @@ sequenceDiagram
 | Critère | Synchrone (REST/gRPC) | Asynchrone (EDA) |
 |---------|-----------------------|------------------|
 | **Couplage temporel** | Fort : tous les services doivent être disponibles *en même temps*. | Faible : l'émetteur ne dépend que du bus. |
-| **Si notifications est down** | La validation échoue ou attend un timeout ; il faut un retry côté appelant. | La validation réussit ; le SMS part au redémarrage (événement rejoué). |
+| **Si notifications est down** | La validation échoue ou attend un timeout ; il faut un retry côté appelant. | La validation réussit ; le SMS part quand le service revient (événement rejoué depuis l'outbox, même après un redémarrage). |
 | **Latence perçue** | Somme des latences de la chaîne. | Seulement l'écriture locale + publication. |
 | **Disponibilité globale** | Produit des disponibilités (99,9 % × 99,9 % × 99,9 % ≈ 99,7 %). | Celle du service appelé + du bus. |
 | **Cohérence** | Immédiate. | À terme (quelques ms à quelques s). |
 | **Ajouter un consommateur** (ex. facturation) | Modifier l'appelant. | S'abonner à l'événement, émetteur inchangé. |
 | **Débogage** | Simple (une pile d'appels). | Plus dur → traces distribuées (OpenTelemetry, Phase 3). |
 
-**Ne pas perdre d'événement (transactional outbox) :** en production, l'événement est écrit dans
-une table `outbox` *dans la même transaction* que le changement de statut, puis un relais le publie
-sur RabbitMQ. Sans cela, un crash entre le `COMMIT` et le `publish` perd l'événement.
-Les consommateurs sont **idempotents** (l'`UPDATE` de la projection peut être rejoué sans effet de bord).
+**Ne pas perdre d'événement (transactional outbox, implémenté) :** l'événement est écrit dans la
+table `outbox` *dans la même transaction SQLite* que le changement de statut
+([sqlite_repository.py](../src/smarthealth/consultations/adapters/outbound/sqlite_repository.py)).
+Sans cela, un crash entre le `COMMIT` et la publication perd l'événement ; inversement, une
+transaction annulée ne publie rien. Un relais ([shared/outbox.py](../src/smarthealth/shared/outbox.py))
+livre ensuite chaque événement à chaque abonné et enregistre chaque livraison réussie dans
+`outbox_livraisons` : l'état « en attente » est **persistant** et survit à un redémarrage.
 
-**Ce qui est implémenté :** bus in-memory ([shared/event_bus.py](../src/smarthealth/shared/event_bus.py))
-derrière le port `EventPublisher`. Un abonné en échec ne bloque ni l'émetteur ni les autres ; son
-événement est mis en attente puis rejoué. Démo : `POST /demo/sms/panne/true`, valider une
-consultation (200), `POST /demo/sms/panne/false` → le SMS part. Test :
-`test_resilience_eda_sms_en_panne_puis_rejoue`. RabbitMQ et l'outbox se branchent derrière le même
-port sans toucher au domaine.
+- Un abonné en échec (ex. SMS) ne bloque ni l'émetteur ni les autres abonnés ; ses événements
+  suivants attendent derrière lui, ce qui préserve l'ordre par abonné.
+- Livraison **au moins une fois** : un crash entre « handler réussi » et « livraison enregistrée »
+  provoque une relivraison. Les handlers sont donc **idempotents** : chaque événement porte un
+  `event_id` ; notifications mémorise (event_id, canal) dans sa propre base ; la projection utilise
+  `INSERT OR IGNORE` + un `UPDATE` vers un état fixe, donc un rejeu ne fait pas régresser le statut.
+- Le relais tourne après chaque écriture HTTP et au démarrage (démo) ; en production, un worker
+  séparé publie vers RabbitMQ.
+
+Démo : `POST /demo/sms/panne/true`, valider une consultation (200), `POST /demo/sms/panne/false`
+→ le SMS part. Tests : `test_resilience_eda_sms_en_panne_puis_rejoue`,
+`test_evenement_en_attente_survit_au_redemarrage`, `test_notification_idempotente`,
+`test_projection_idempotente`, `test_outbox_et_consultation_dans_la_meme_transaction`.
+
+Limite connue : deux validations *concurrentes* de la même consultation peuvent toutes deux lire
+`DEMANDEE` et produire deux événements (deux `event_id`). Correctif prévu : verrou optimiste
+(`UPDATE … WHERE id = ? AND statut = 'DEMANDEE'`, ou colonne `version`).
 
 ## 3. CQRS — séparation écriture / lecture
 

@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from smarthealth.consultations.application.ports import ConsultationRepository, EventPublisher
+from smarthealth.consultations.application.ports import ConsultationRepository
 from smarthealth.consultations.domain.model import (
     Consultation,
     CreneauHoraire,
@@ -27,8 +27,8 @@ class DemanderConsultationCommand:
 
 
 class DemanderConsultation:
-    def __init__(self, repo: ConsultationRepository, events: EventPublisher) -> None:
-        self.repo, self.events = repo, events
+    def __init__(self, repo: ConsultationRepository) -> None:
+        self.repo = repo
 
     def execute(self, cmd: DemanderConsultationCommand) -> Consultation:
         praticien = PraticienId(cmd.praticien_id)
@@ -39,27 +39,26 @@ class DemanderConsultation:
             Motif(cmd.motif),
             agenda_praticien=self.repo.list_by_praticien(praticien),
         )
-        self.repo.save(consultation)
-        self.events.publish(ConsultationDemandee(
+        # Consultation + événement écrits dans la même transaction (outbox).
+        self.repo.save(consultation, [ConsultationDemandee(
             consultation.id, cmd.patient_id, cmd.praticien_id, cmd.debut, cmd.fin, cmd.motif,
-        ))
+        )])
         return consultation
 
 
 class ValiderConsultation:
-    def __init__(self, repo: ConsultationRepository, events: EventPublisher) -> None:
-        self.repo, self.events = repo, events
+    def __init__(self, repo: ConsultationRepository) -> None:
+        self.repo = repo
 
     def execute(self, consultation_id: str) -> Consultation:
         consultation = self.repo.get(consultation_id)
         if consultation is None:
             raise ConsultationIntrouvable(consultation_id)
         consultation.valider()
-        self.repo.save(consultation)
-        self.events.publish(ConsultationValidee(
+        self.repo.save(consultation, [ConsultationValidee(
             consultation.id,
             consultation.patient_id.value,
             consultation.praticien_id.value,
             consultation.creneau.debut,
-        ))
+        )])
         return consultation

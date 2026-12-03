@@ -1,7 +1,7 @@
-"""Composition root du monolithe modulaire : câble modules, adaptateurs et bus."""
+"""Composition root du monolithe modulaire : câble modules, adaptateurs et outbox."""
 import sqlite3
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from smarthealth.consultations.adapters.inbound.rest_api import build_router
 from smarthealth.consultations.adapters.outbound.sqlite_repository import (
@@ -16,44 +16,66 @@ from smarthealth.notifications.service import (
     FakeSmsNotifier,
     FakeSmtpNotifier,
     NotificationService,
+    lister_envoyees,
 )
-from smarthealth.shared.event_bus import InMemoryEventBus
 from smarthealth.shared.events import ConsultationDemandee, ConsultationValidee
+from smarthealth.shared.outbox import OutboxRelay
 
 
-def create_app(write_db: str = "smarthealth_write.db", read_db: str = "smarthealth_read.db") -> FastAPI:
-    # CQRS : deux bases distinctes (écriture normalisée / lecture dénormalisée).
-    write_conn = sqlite3.connect(write_db, check_same_thread=False)
+def create_app(
+    write_db: str = "smarthealth_write.db",
+    read_db: str = "smarthealth_read.db",
+    notif_db: str = "smarthealth_notifications.db",
+    smtp: FakeSmtpNotifier | None = None,
+    sms: FakeSmsNotifier | None = None,
+) -> FastAPI:
+    # Écriture (consultations + outbox) : une connexion par opération, dans le repository.
+    # Lecture CQRS et notifications : chaque module a sa propre base.
     read_conn = sqlite3.connect(read_db, check_same_thread=False)
+    notif_conn = sqlite3.connect(notif_db, check_same_thread=False)
+    smtp = smtp or FakeSmtpNotifier()
+    sms = sms or FakeSmsNotifier()
 
-    bus = InMemoryEventBus()
-    repo = SqliteConsultationRepository(write_conn)
+    repo = SqliteConsultationRepository(write_db)
+    relay = OutboxRelay(write_db)
     projection = HistoriqueProjection(read_conn)
-    smtp, sms = FakeSmtpNotifier(), FakeSmsNotifier()
 
-    bus.subscribe(ConsultationDemandee, projection.on_demandee)
-    bus.subscribe(ConsultationValidee, projection.on_validee)
-    bus.subscribe(ConsultationValidee, NotificationService(smtp).on_consultation_validee)
-    bus.subscribe(ConsultationValidee, NotificationService(sms).on_consultation_validee)
+    # Noms d'abonnés stables : ils identifient les livraisons déjà faites entre redémarrages.
+    relay.subscribe(ConsultationDemandee, "history", projection.on_demandee)
+    relay.subscribe(ConsultationValidee, "history", projection.on_validee)
+    relay.subscribe(ConsultationValidee, "notifications.email",
+                    NotificationService(smtp, "email", notif_conn).on_consultation_validee)
+    relay.subscribe(ConsultationValidee, "notifications.sms",
+                    NotificationService(sms, "sms", notif_conn).on_consultation_validee)
 
     app = FastAPI(title="SmartHealth 2026 — Gestion des Consultations")
-    app.include_router(build_router(DemanderConsultation(repo, bus), ValiderConsultation(repo, bus)))
+    app.include_router(build_router(DemanderConsultation(repo), ValiderConsultation(repo)))
+
+    @app.middleware("http")
+    async def relayer_apres_ecriture(request: Request, call_next):
+        # Démo : le relais tourne après chaque écriture. En production : un worker séparé.
+        response = await call_next(request)
+        if request.method != "GET":
+            relay.dispatch()
+        return response
 
     @app.get("/patients/{patient_id}/historique", tags=["history (lecture CQRS)"])
     def historique(patient_id: str) -> list[dict]:
         return projection.historique(patient_id)
 
-    # --- endpoints de démo (journal des fakes, simulation de panne) ---
+    # --- endpoints de démo (journal des envois, simulation de panne) ---
     @app.get("/demo/notifications", tags=["demo"])
     def journal_notifications() -> dict:
-        return {"email": smtp.journal, "sms": sms.journal, "en_attente": len(bus.en_echec)}
+        return {"envoyees": lister_envoyees(notif_conn), "en_attente": relay.en_attente()}
 
     @app.post("/demo/sms/panne/{etat}", tags=["demo"])
     def panne_sms(etat: bool) -> dict:
         sms.en_panne = etat
-        if not etat:
-            bus.rejouer_echecs()
-        return {"sms_en_panne": sms.en_panne, "en_attente": len(bus.en_echec)}
+        return {"sms_en_panne": sms.en_panne}
 
-    app.state.bus, app.state.sms, app.state.smtp = bus, sms, smtp
+    # Au démarrage : reprendre les événements restés en attente (ex. après un crash).
+    relay.dispatch()
+
+    app.state.relay, app.state.smtp, app.state.sms = relay, smtp, sms
+    app.state.connexions = [read_conn, notif_conn]
     return app

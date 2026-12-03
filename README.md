@@ -20,7 +20,7 @@ python -m venv .venv
 .venv\Scripts\activate          # Windows  (Linux/Mac : source .venv/bin/activate)
 pip install -e ".[dev,mcp]"
 
-pytest                          # 14 tests : domaine (sans infra) + intégration API
+pytest                          # 20 tests : domaine, API, outbox, idempotence, concurrence
 lint-imports                    # règles d'architecture (hexagone + modules étanches)
 uvicorn smarthealth.main:create_app --factory --reload   # http://127.0.0.1:8000/docs
 python mcp_server/server.py     # serveur MCP (stdio), l'API doit tourner
@@ -32,7 +32,8 @@ python mcp_server/server.py     # serveur MCP (stdio), l'API doit tourner
 2. Recréer le même créneau pour le même praticien → **409** (règle de non-chevauchement).
 3. `POST /demo/sms/panne/true` → la passerelle SMS tombe.
 4. `POST /consultations/{id}/validation` → **200** malgré la panne (découplage EDA).
-5. `GET /demo/notifications` → email envoyé, SMS `en_attente: 1`.
+5. `GET /demo/notifications` → email envoyé, `en_attente: 1` (persisté dans l'outbox SQLite :
+   survit à un redémarrage de l'API).
 6. `POST /demo/sms/panne/false` → le SMS est rejoué et part.
 7. `GET /patients/P-001/historique` → modèle de lecture CQRS à jour.
 
@@ -48,10 +49,15 @@ src/smarthealth/
   consultations/adapters/      REST (entrant), SQLite (sortant)
   notifications/               consommateur d'événements, port Notifier + fakes SMTP/SMS
   history/                     projection de lecture CQRS
-  shared/                      contrats d'événements + bus in-memory
+  shared/                      contrats d'événements + transactional outbox et relais
   main.py                      composition (câblage)
 mcp_server/server.py           outil MCP get_dossier_patient (lecture seule, via l'API)
 ```
 
-Simplifications volontaires : SQLite au lieu de PostgreSQL, bus in-memory au lieu de RabbitMQ
-(mêmes ports, remplaçables sans toucher au domaine). Données 100 % synthétiques.
+Simplifications volontaires : SQLite au lieu de PostgreSQL, relais d'outbox qui appelle les
+handlers en processus au lieu de publier sur RabbitMQ (mêmes ports, remplaçables sans toucher au
+domaine). Données 100 % synthétiques.
+
+Garanties : consultation et événement écrits dans la même transaction (outbox) ; livraison
+« au moins une fois » avec handlers idempotents ; non-chevauchement garanti en concurrence par
+des triggers SQLite (PostgreSQL : contrainte `EXCLUDE`, voir [ADR 0004](docs/adr/0004-garde-chevauchement-concurrence.md)).
