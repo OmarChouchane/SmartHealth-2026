@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>SmartHealth 2026 — Rapport de soutenance</title>
+<style>
+  @page { size: A4; margin: 1.8cm; }
+  body { font-family: "Segoe UI", Calibri, Arial, sans-serif; font-size: 11pt; line-height: 1.3; color: #1a1a1a; margin: 0; }
+  h1 { font-size: 20pt; margin: 0 0 2pt; color: #1f3864; }
+  h2 { font-size: 13pt; color: #1f3864; border-bottom: 1.5px solid #1f3864; margin: 10pt 0 4pt; padding-bottom: 1pt; break-after: avoid; }
+  h3 { font-size: 11pt; margin: 6pt 0 2pt; color: #2e5597; break-after: avoid; }
+  p { margin: 2pt 0 4pt; }
+  ul { margin: 2pt 0 4pt; padding-left: 16pt; }
+  li { margin: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 3pt 0 6pt; page-break-inside: avoid; }
+  th, td { border: 1px solid #b4bfcf; padding: 2pt 4pt; vertical-align: top; text-align: left; }
+  th { background: #e7ecf4; }
+  figure { margin: 4pt 0; text-align: center; page-break-inside: avoid; }
+  figure svg { max-height: 6.2cm; max-width: 100% !important; }
+  figcaption { font-size: 9pt; color: #555; }
+  code, pre.code { font-family: Consolas, monospace; font-size: 9.5pt; }
+  pre.code { background: #f4f6f9; border: 1px solid #dde3ec; padding: 4pt 6pt; margin: 3pt 0 6pt; page-break-inside: avoid; white-space: pre; }
+  .meta { color: #444; margin-bottom: 6pt; }
+  .note { font-style: italic; color: #444; }
+  .cols { display: flex; gap: 10pt; }
+  .cols > * { flex: 1; min-width: 0; }
+</style>
+</head>
+<body>
+
+<h1>SmartHealth 2026</h1>
+<div class="meta"><b>Omar Chouchane</b> — INSAT, RT — Module « Architectures Modernes » — 3 décembre 2026</div>
+<p><b>Contexte.</b> SmartHealth déploie une plateforme de télé-médecine qui relie patients, praticiens et capteurs
+IoT médicaux (cardio, glycémie temps réel), avec un assistant IA de pré-diagnostic. La plateforme doit passer de
+1 000 à plus de 1 000 000 d'utilisateurs actifs. Elle est soumise au RGPD, à NIS2 et à l'hébergement HDS.
+Ce rapport présente l'analyse, les arbitrages et la conception, ainsi que l'implémentation du sous-système
+« Gestion des Consultations » (hexagonal, EDA, CQRS, MCP).</p>
+
+<h2>1. Spécifications</h2>
+<div class="cols">
+<table>
+  <tr><th>BF</th><th>Besoin fonctionnel prioritaire</th></tr>
+  <tr><td>BF1</td><td>Gérer les consultations : demande sur un créneau, validation par le praticien, notification email/SMS.</td></tr>
+  <tr><td>BF2</td><td>Consulter le dossier / historique médical du patient.</td></tr>
+  <tr><td>BF3</td><td>Collecter les mesures IoT en temps réel et alerter au-delà d'un seuil.</td></tr>
+</table>
+<table>
+  <tr><th>BNF</th><th>Exigence</th></tr>
+  <tr><td>Performance</td><td>p95 &lt; 300 ms sur l'historique.</td></tr>
+  <tr><td>Disponibilité</td><td>99,95 %/mois ; une panne SMS ne bloque pas la validation.</td></tr>
+  <tr><td>Sécurité</td><td>TLS 1.3, chiffrement au repos, aucune donnée de santé dans les logs.</td></tr>
+  <tr><td>Scalabilité</td><td>1 000 → 1 M d'utilisateurs, scaling horizontal.</td></tr>
+  <tr><td>Auditabilité</td><td>100 % des accès au dossier tracés, hébergement HDS.</td></tr>
+</table>
+</div>
+<table>
+  <tr><th colspan="6">Scénario de qualité — performance sous charge</th></tr>
+  <tr><th>Source</th><th>Stimulus</th><th>Environnement</th><th>Artefact</th><th>Réponse</th><th>Mesure</th></tr>
+  <tr><td>Patients et praticiens (pic lundi 9 h)</td><td>10 000 req/s historique + demandes</td><td>Production, 1 M d'actifs, un nœud en maintenance</td><td>API Consultations + modèle de lecture</td><td>Traitement sans erreur, autoscaling</td><td>p95 &lt; 300 ms, p99 &lt; 800 ms, erreurs &lt; 0,1 %, scaling &lt; 2 min</td></tr>
+</table>
+<p class="note">La mesure est une <b>cible</b> de conception, pas un résultat mesuré. 10 000 req/s ≈ 1 M d'actifs × ~1 % simultanés au pic × ~1 req/s.</p>
+
+<h2>2. Grille d'arbitrage</h2>
+<p>Une décision d'<b>architecture</b> touche plusieurs modules, impacte les BNF et coûte cher à changer (découpage,
+style de communication, modèle de données). Un choix de <b>design local</b> reste dans un module et se change en une PR
+(nom de classe, format d'un DTO interne).</p>
+<table>
+  <tr><th>Choix</th><th>Portée</th><th>Coût de changement</th><th>Impact BNF</th><th>Parties prenantes</th></tr>
+  <tr><td><b>Monolithe modulaire</b></td><td>Globale</td><td>Moyen : frontières étanches vérifiées, extraction possible</td><td>+ performance, simplicité ; − scaling fin</td><td>Dev, ops, direction</td></tr>
+  <tr><td><b>EDA</b> (validation)</td><td>Inter-modules</td><td>Élevé : mode de communication et gestion d'erreurs</td><td>+ disponibilité, scalabilité ; − cohérence à terme</td><td>Dev, ops, patients</td></tr>
+  <tr><td><b>CQRS</b></td><td>Consultations + history</td><td>Moyen : projection reconstructible</td><td>+ performance lecture ; − stockage, cohérence à terme</td><td>Dev, DBA, DPO</td></tr>
+</table>
+
+<h2>3. Architecture hexagonale — Gestion des Consultations</h2>
+<figure>
+<pre class="mermaid">
+flowchart LR
+  MCP["Serveur MCP"] -. lecture .-> REST["API REST"]
+  REST --> UC["Cas d'usage"]
+  UC --> DOM["Domaine"]
+  UC --> REPO["Repository"]
+  REPO --> DB[("SQLite + outbox")]
+  DB --> RELAY["Relais"]
+  RELAY --> NOTIF["Notifier"]
+  NOTIF --> SMTP["SMTP fake"]
+  NOTIF --> SMS["SMS fake"]
+</pre>
+<figcaption>Figure 1 — Hexagone : domaine au centre, ports, adaptateurs</figcaption>
+</figure>
+<ul>
+  <li><b>Domaine</b> (pur Python, sans framework) : entité <code>Consultation</code> ; objets valeurs <code>CreneauHoraire</code>, <code>Motif</code>, <code>PatientId</code>, <code>PraticienId</code>.</li>
+  <li><b>Règles</b> : (1) pas de chevauchement de créneaux pour un praticien ; (2) transitions DEMANDEE → VALIDEE → TERMINEE | ANNULEE ; (3) annulation impossible moins de 2 h avant.</li>
+  <li><b>Ports</b> : entrants = cas d'usage ; sortants = <code>ConsultationRepository</code> (enregistre la consultation et ses événements dans une transaction), <code>Notifier</code>.</li>
+  <li><b>Adaptateurs</b> : REST (FastAPI), SQLite (PostgreSQL en production), SMTP/SMS factices.</li>
+  <li><b>Concurrence</b> : deux demandes simultanées peuvent lire le même agenda libre. Des triggers SQLite et <code>BEGIN IMMEDIATE</code> refusent la seconde écriture ; en PostgreSQL : contrainte <code>EXCLUDE</code> sur <code>tstzrange</code> (ADR 0004).</li>
+</ul>
+
+<h2>4. Distribution, EDA et CQRS</h2>
+<h3>Monolithe modulaire d'abord</h3>
+<p>Domaine encore jeune, déploiement et sécurité plus simples, appels en mémoire, et un monolithe sans état se
+réplique horizontalement. Les modules <code>consultations</code>, <code>notifications</code>, <code>history</code> ne
+communiquent que par événements (vérifié par <code>import-linter</code>). L'<b>analyse d'images</b> est isolée en
+microservice ou serverless : GPU, charge par pics, scale-to-zero, cycle de release des modèles IA séparé, et sa
+panne ne fait pas tomber les consultations.</p>
+
+<h3>EDA : validation de consultation</h3>
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  actor P as Praticien
+  participant API as consultations
+  participant DB as Base écriture
+  participant R as Relais outbox
+  participant N as notifications
+  participant H as history
+  P->>API: POST /consultations/{id}/validation
+  API->>DB: statut VALIDEE + INSERT outbox (1 transaction)
+  API-->>P: 200 (n'attend personne)
+  R->>DB: événements non traités
+  R-)N: ConsultationValidee (email, SMS)
+  R-)H: ConsultationValidee (projection)
+</pre>
+<figcaption>Figure 2 — Flux asynchrone. En REST synchrone, l'API appellerait notifications puis history et attendrait chaque réponse.</figcaption>
+</figure>
+<table>
+  <tr><th>Critère</th><th>Synchrone (REST/gRPC)</th><th>Asynchrone (EDA)</th></tr>
+  <tr><td>Couplage temporel</td><td>Fort : tous disponibles en même temps</td><td>Faible : l'émetteur n'attend personne</td></tr>
+  <tr><td>Notifications en panne</td><td>Validation en échec ou timeout</td><td>Validation OK, SMS envoyé au retour du service</td></tr>
+  <tr><td>Disponibilité</td><td>Produit : 99,9 %³ ≈ 99,7 %</td><td>Celle du service appelé</td></tr>
+  <tr><td>Cohérence / débogage</td><td>Immédiate / simple</td><td>À terme / traces distribuées</td></tr>
+</table>
+<p><b>Transactional outbox</b> : l'événement est écrit dans la même transaction que le statut, donc rien n'est perdu
+en cas de crash ou de redémarrage. Un abonné en échec ne bloque pas les autres. La livraison est « au moins une fois »,
+d'où des handlers <b>idempotents</b> (clé <code>event_id</code>).</p>
+
+<h3>CQRS</h3>
+<figure>
+<pre class="mermaid">
+flowchart LR
+  C["Commandes POST"] --> W[("Écriture : consultations, normalisée")]
+  W --> E["Événements via outbox"]
+  E --> R[("Lecture : historique_patient, dénormalisée")]
+  Q["GET /patients/{id}/historique"] --> R
+</pre>
+<figcaption>Figure 3 — Deux bases distinctes ; la lecture est alimentée par les événements</figcaption>
+</figure>
+<p>L'écriture garantit l'intégrité et les invariants, la lecture répond sans jointure (index patient, date).
+<b>Cohérence à terme</b> : l'historique peut afficher « DEMANDEE » un court instant après la validation, ce qui est
+acceptable pour l'affichage. La règle de chevauchement, elle, se vérifie uniquement côté écriture. La projection se
+reconstruit en rejouant les événements. Deux copies de données de santé impliquent deux périmètres à protéger (RGPD).</p>
+
+<h2>5. IA, Zero-Trust, observabilité, FinOps</h2>
+<h3>RAG et MCP</h3>
+<figure>
+<pre class="mermaid">
+flowchart LR
+  S["Sources validées"] --> CH["Chunking"] --> EM["Embeddings"] --> VS[("Base vectorielle HDS")]
+  U["Praticien"] --> AG["Agent IA"]
+  AG --> VS
+  AG -- "outil MCP" --> API["API REST lecture seule"]
+  AG --> LLM["LLM + citations"] --> H["Proposition validée par le praticien"]
+</pre>
+<figcaption>Figure 4 — Pipeline RAG ; l'agent accède au dossier via MCP</figcaption>
+</figure>
+<p><b>MCP</b> découple l'agent des API : il découvre les outils et leur schéma, on peut changer de LLM sans toucher
+SmartHealth, et le serveur MCP absorbe les évolutions d'API. <b>Garde-fous</b> : humain dans la boucle, lecture seule,
+consentement du patient, journal d'audit sans contenu médical, données pseudonymisées, « je ne sais pas » sans source.</p>
+
+<h3>Zero-Trust (« Never Trust, Always Verify »)</h3>
+<table>
+  <tr><th>Pilier</th><th>Choix</th></tr>
+  <tr><td>Identité (IAM)</td><td>IdP OIDC, MFA praticiens, jetons courts (5–15 min), identités de service (SPIFFE)</td></tr>
+  <tr><td>Politiques dynamiques</td><td>OPA à chaque requête : rôle, relation de soin, consentement, contexte, risque</td></tr>
+  <tr><td>Moindre privilège</td><td>Un praticien ne lit que ses patients ; agent IA en lecture seule sur consentement</td></tr>
+  <tr><td>Chiffrement</td><td>TLS 1.3 client, mTLS entre services, AES-256 au repos, clés KMS/HSM</td></tr>
+  <tr><td>Surveillance</td><td>Journal d'audit de chaque accès, micro-segmentation des bases</td></tr>
+</table>
+
+<h3>Observabilité et FinOps / Green IT</h3>
+<div class="cols">
+<table>
+  <tr><th>OpenTelemetry</th><th>Usage</th></tr>
+  <tr><td>Traces</td><td>De l'API aux consommateurs (<code>traceparent</code> dans les messages)</td></tr>
+  <tr><td>Métriques</td><td>RED par endpoint, événements en attente, alertes SLO</td></tr>
+  <tr><td>Logs</td><td>JSON corrélés par <code>trace_id</code>, sans donnée de santé</td></tr>
+</table>
+<table>
+  <tr><th>Levier</th><th>Action</th></tr>
+  <tr><td>Visibilité</td><td>Tags module/env/équipe</td></tr>
+  <tr><td>Scaling</td><td>Autoscaling RED, GPU scale-to-zero</td></tr>
+  <tr><td>Achats</td><td>Réservé (base) + spot (lots)</td></tr>
+  <tr><td>Sobriété</td><td>Rétention logs 7–30 j, traces échantillonnées, région bas carbone</td></tr>
+</table>
+</div>
+
+<h2>6. Implémentation</h2>
+<pre class="code">src/smarthealth/
+  consultations/domain/        règles métier (pur Python)
+  consultations/application/   cas d'usage, ports
+  consultations/adapters/      REST (FastAPI), SQLite
+  notifications/  history/     Notifier + fakes, projection CQRS
+  shared/  main.py             événements + outbox, câblage
+mcp_server/server.py           outil MCP          tests/   20 tests</pre>
+<p><b>20 tests</b> (pytest) : 9 sur les règles du domaine, sans base ni réseau ; 5 tests d'API ; 6 sur l'outbox
+(redémarrage, atomicité), l'idempotence et la concurrence (8 demandes simultanées → 1 seule acceptée).
+<b>3 contrats import-linter</b> : couches hexagonales, domaine sans framework, modules étanches. Ajouter
+<code>import fastapi</code> dans le domaine donne <code>BROKEN</code> / <code>Contracts: 2 kept, 1 broken</code>.</p>
+<p><b>Démo de résilience</b> : <code>POST /demo/sms/panne/true</code>, valider (200), <code>GET /demo/notifications</code>
+→ email envoyé, <code>en_attente: 1</code> ; <code>POST /demo/sms/panne/false</code> → SMS envoyé, sans doublon d'email.
+<b>Serveur MCP</b> : outil <code>get_dossier_patient</code> en lecture seule (<code>read_only_hint</code>), qui passe par
+l'API REST et journalise chaque appel sans donnée médicale.</p>
+
+<h2>7. Limites et perspectives</h2>
+<ul>
+  <li><b>SQLite, pas de RabbitMQ</b> : le relais appelle les handlers dans le processus. PostgreSQL (contrainte <code>EXCLUDE</code>, ADR 0004) et RabbitMQ se branchent derrière les mêmes ports.</li>
+  <li><b>Relais mono-processus</b> : un verrou en mémoire évite deux relais concurrents dans un processus, pas entre plusieurs instances. Il faudrait un worker unique ou un verrou en base.</li>
+  <li><b>Livraison « au moins une fois »</b> : le traitement et l'enregistrement de la livraison ne sont pas atomiques. L'idempotence des handlers est donc obligatoire.</li>
+  <li><b>Validations concurrentes</b> d'une même consultation : deux événements possibles. Correctif : verrou optimiste (<code>WHERE statut = 'DEMANDEE'</code>).</li>
+  <li><b>OpenTelemetry</b> : décrit, pas instrumenté.</li>
+</ul>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true, theme: "neutral", flowchart: { useMaxWidth: true }, sequence: { useMaxWidth: true } });</script>
+</body>
+</html>
